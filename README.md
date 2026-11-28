@@ -41,7 +41,7 @@ Select **Settings → Pages → Source → GitHub Actions** once. Pushing articl
 
 Numbers all four figures and gives speed testing its own Section 5, with updated section numbering and navigation. The speed suite includes controlled tests, representative replay, and scored quality under load. Defines timing metrics, workload/load profiles, and speed reproduction requirements. Retains the four versioned records required for each result: reference, supplied recipe, environment (including driver version), and benchmark. Each future result must publish a runnable benchmark package and evidence so others can verify it. Experiments and worked examples remain deferred.
 
-See `benchmarks/README.md` for the package contract, `tools/run_benchmark.py` for command execution and recording, and `tools/reference.py` for reference generation. The wrapper does not implement scoring or provide a benchmark dataset.
+See `plan/implementation-plan.md` for the draft plan to implement the harness and procedure, `benchmarks/README.md` for the package contract, `tools/run_benchmark.py` for command execution and recording, and `tools/reference.py` for reference generation. The wrapper does not implement scoring or provide a benchmark dataset.
 
 ## Research scope
 
