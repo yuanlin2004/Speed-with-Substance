@@ -1,6 +1,6 @@
 # SWS implementation plan
 
-Status: draft for review, November 28, 2026. Targets methodology v1.12 (`docs/index.html` at commit `b4209d2`).
+Status: draft for review, November 28, 2026; first target added the same day (Section 2a). Targets methodology v1.12 (`docs/index.html` at commit `b4209d2`).
 
 This plan turns the Speed with Substance (SWS) methodology into working code and an operating procedure for one DGX Spark. It is a plan, not a result: nothing here has been run on hardware, and every runtime or sample-size figure is an estimate to be replaced by pilot measurements.
 
@@ -36,6 +36,41 @@ The file lives outside `docs/` on purpose. Everything in `docs/` is deployed to 
 | Section 6 gate table | Complete as of `b4209d2`: Δ, lost-answer, application floor, critical fixtures, each three-way, failure takes precedence. | Implement exactly; the earlier "passes Δ but fails retention" gap is now defined (overlap → inconclusive, lower bound above cap → fail). |
 
 ---
+
+## 2a. First target (set by Yuan, November 28, 2026)
+
+**Model:** Qwen3.8-Flash-Next (`Qwen/Qwen3.8-Flash-Next`). **Engines:** vLLM, Chisel (`yuanlin2004/chisel-cherry`, release M5), and Strata (`niko1221/strata`). **Machines:** spark1 and mm2014.
+
+### What the model means for the plan
+
+The [model README](https://raw.githubusercontent.com/QwenLM/Qwen3.8-Flash-Next/main/README.md) describes a multimodal MoE: a 125B-parameter main model plus 51B of n-gram embeddings, with 6B parameters active per token. The architecture is new: Gated DeltaNet + Qwen Sparse Attention hybrid, Gated Residual, and n-gram embeddings. That changes four things.
+
+1. **The reference cannot be resident.** At two bytes per parameter the original checkpoint is roughly 350 GB (about 250 GB for the main model and 100 GB for the n-gram table). It must come from SSD, as Section 2.2 of the article anticipates. Chisel's own baseline profile uses the NVFP4 checkpoint as its reference because BF16 does not fit; SWS cannot do that, since the article requires the original precision.
+2. **Naive offload is too slow for generated answers.** `tools/reference.py` uses Accelerate's module-level disk offload, which re-reads every offloaded module, including all experts in a layer and possibly the whole n-gram table, on every forward pass. That is roughly one sweep of 150 GB or more from SSD per generated token. Teacher-forced L1 passes need one sweep per batch of sequences and are workable. Generated L2 answers for thousands of items at hundreds of tokens each are not. The estimate assumes NVMe reads of a few GB/s and must be measured on spark1 in Phase 1.
+3. **The reference runner needs a layer-streamed, batched design.** Load each layer's weights once per decode step and run every active sequence through it before moving on (the FlexGen pattern). The cost per step is then about one weight sweep regardless of batch size, so a large batch amortizes it. The hybrid architecture helps: Gated DeltaNet layers keep a fixed-size recurrent state per sequence, so only the sparse-attention layers grow a KV cache. Read n-gram embedding rows by memory-mapped lookup instead of loading the table. Run attention, dense, and shared parts resident if they fit, and page only the routed experts. This is the main new engineering item and replaces the "grow `reference.py`" line in Section 2 for this model. Its output must match a resident Transformers run on a truncated or smaller same-family model before it is trusted (D8).
+4. **Text only in v1.** The model is multimodal; v1 evaluates text prompts only and says so in the benchmark record. The README shows Transformers serving the model, but probably not through `AutoModelForCausalLM`, so the reference loader needs a reviewed adapter for this model class.
+
+### The three engines as recipes
+
+Each engine plus its exact weights and settings is a separate recipe. None of them can serve BF16 on one Spark, so every candidate is a quantized recipe compared with the SSD reference.
+
+| Recipe | Weights | What we know | L1 coverage | Specific checks |
+|---|---|---|---|---|
+| vLLM | `nvidia/Qwen3.8-Flash-Next-NVFP4` | Runs on spark1 in Chisel's baseline (vLLM nightly in a custom container with a host-file n-gram gather fix, October 2026; about 48.5 ms/token at one user without speculation, about 31 ms with MTP k=2). | `prompt_logprobs` for NLL and top-k coarsened KL, to verify on this build | MTP on and off are two recipes; the custom image must be published by digest or Dockerfile so others can rebuild it. |
+| Chisel M5 | Chisel's own packed image derived from the NVFP4 checkpoint, plus its plans | C++/CUDA engine, OpenAI-compatible subset (`/v1/completions`, `/v1/chat/completions`, `/health`, `/metrics`). Speculative decoding with MTP drafts; n-gram rows served from SSD through a host mailbox. Plans can include lossy formats tagged as such. **No `m5` tag exists yet** (latest tags are `m4` and `m4.1`). | Text only as documented; no logprob route in the engine contract | Pin the M5 tag and the plan hashes it reports in `/metrics`. Speculation probes (verifier acceptance and rollback), recurrent-state replay, and SSD contention from n-gram lookups under load. |
+| Strata | GGUF quants (Unsloth Q8_0 to UD-Q4_K_XL; ISTA-DASLab low-bit) or NVFP4 | llama.cpp-derived, MIT. Its docs list DGX Spark (GB10) as supported, tested on driver 580.173 and CUDA 13.0. | `top_logprobs` up to 20 on generated tokens; teacher-forced prompt scoring to verify, so NLL and coarsened KL may be unmeasured | Choose one or two quants (D9). Its drafter and slot scheduling are part of the recipe. |
+
+**Independence.** Yuan maintains Chisel. Results for a Chisel recipe should carry a visible disclosure on the board, and its benchmark package should be reproducible by someone outside the project, as `SPONSORSHIP.md` already requires for funding. Treat this as part of the publication checklist.
+
+### Machines
+
+- **spark1** (the DGX Spark): candidate serving, SSD-offload reference generation, and speed runs. Needs room for the BF16 checkpoint (about 350 GB), the NVFP4 checkpoint, Chisel's image (about 130 GB with the n-gram copy, per its own run notes), the chosen GGUFs, and the reference artifacts. Plan on more than 1 TB free. Reuse Chisel's GPU-lock convention so a reference run, a Chisel job, and an SWS speed run never overlap.
+- **mm2014**: role to be confirmed (D7). If it is a separate machine on the same network, it runs harness development and CI, the load generator for speed runs, scoring, EvalPlus sandboxes, and any judges, so none of them share spark1's unified memory during measurement.
+
+### Revised first phases
+
+- **Phase 1 becomes two tracks.** (a) Build and validate the layer-streamed reference runner on a model that fits resident, ideally a smaller Qwen3.8-family model that shares the hybrid architecture, then measure seconds per step on the full Flash-Next checkpoint from spark1's SSD. (b) Bring up all three engines on spark1 with pinned images and confirm each one's logprob coverage.
+- **Phase 2 vertical slice** uses Flash-Next directly: vLLM NVFP4 against the reference on GSM8K, IFEval, ARC-C, and the structured fixtures at concurrency 1. Chisel and Strata join once the slice produces a correct decision table.
 
 ## 3. Architecture
 
@@ -99,7 +134,7 @@ An adapter knows how to launch a recipe (container + command), wait for health, 
 | `token_timestamps` vs `chunk_timestamps` | Decides whether inter-token latency or only chunk timing is reported. |
 | `batch_invariant_mode` | Recorded; used only to build a debugging reference, never as the qualified mode unless it is the production mode. |
 
-v1 adapter: **vLLM** (OpenAI-compatible server, `prompt_logprobs`, documented batch-invariance mode, serving benchmark precedent). Second adapter is a decision for Yuan (D3).
+v1 adapters: **vLLM**, **Chisel**, and **Strata** (Section 2a). All three speak an OpenAI-compatible HTTP API, so one client covers serving; each adapter adds its launch command, health check, metrics scrape, and declared capabilities.
 
 ### 3.4 DGX Spark specifics
 
@@ -226,9 +261,9 @@ Phases 0 and parts of 3 (scorer math) and 5 (load generator against a mock serve
 
 HumanEval+ alone cannot pass a 2% lost-answer cap for most models: if about 130 of its 164 items are reference-correct, zero losses already gives an upper bound of about 2.3%. Options: (a) pool related suites into one family (HumanEval+ + MBPP+ as "code"), (b) set δ and τ per family from suite size and application need, (c) treat small suites as diagnostic rather than required gates, (d) accept that they will be inconclusive. **Recommendation:** (a) plus (b), decided before the pilot and written into the benchmark version. Repeated sampling does not help: repeats are not new independent items.
 
-**D2. First model and candidate recipes.** Phase 1 needs a model that fits resident in BF16 on 128 GB (roughly ≤ 30B dense, leaving room for KV and workspace) so the offload path can be checked against a resident run. **Recommendation:** one ~8B instruct model for Phase 1–2, with FP8 and NVFP4 candidates, then a ~30B model, then a large MoE that needs the SSD reference.
+**D2. First model.** Decided: Qwen3.8-Flash-Next. See Section 2a.
 
-**D3. Engines.** **Recommendation:** vLLM first. Second engine chosen by which recipes you most want to rank: TensorRT-LLM (NVFP4 on Blackwell), SGLang, or llama.cpp (GGUF, popular on Spark). Each must be verified on aarch64 before being promised.
+**D3. Engines.** Decided: vLLM, Chisel M5, Strata. See Section 2a.
 
 **D4. Interval methods to freeze.** Proposed: Tango score interval for Δ, Clopper-Pearson for the lost-answer rate and application floor. Clopper-Pearson is conservative and makes D1 slightly worse; Wilson is tighter. Either is defensible; it must be frozen per benchmark version.
 
@@ -236,7 +271,11 @@ HumanEval+ alone cannot pass a 2% lost-answer cap for most models: if about 130 
 
 **D6. Where the code lives.** **Recommendation:** this repository under `harness/`, with `docs/` staying the published site. A separate repository would keep the article history clean but splits the pinning story.
 
-**D7. Off-box helpers.** Is a second machine available for the load generator, judges, and EvalPlus sandboxes? If not, everything is time-sliced on the Spark and the load generator's own CPU use is measured and reported.
+**D7. What mm2014 is.** spark1 and mm2014 are the available machines. The plan assumes mm2014 is a separate machine on the same network that can run the load generator, scoring, sandboxes, and harness CI. If it is not, those jobs are time-sliced on spark1 and the load generator's own CPU use is measured and reported.
+
+**D8. How to produce the BF16 reference.** Options: (a) build the layer-streamed batched reference runner and generate on spark1 from SSD (recommended; keeps everything on owned hardware and matches the article, but it is the largest engineering item and the runtime is unknown until measured); (b) generate the reference once on a rented multi-GPU node with enough memory for BF16, using vLLM or Transformers, and archive the artifacts (fast, costs money, and the reference environment then differs from spark1 and must be recorded as such); (c) use only teacher-forced L1 from SSD and report task preservation against BF16 as unmeasured until (a) or (b) exists. Option (c) is a fallback, not a plan.
+
+**D9. Which Strata quants and which vLLM and Chisel settings.** Each is a separate recipe and each costs a full evaluation. Recommendation for the first round: vLLM NVFP4 without MTP, vLLM NVFP4 with MTP k=2, Chisel M5 default plan, Strata Unsloth Q8_0 (near-lossless control), and Strata UD-Q4_K_XL.
 
 ---
 
